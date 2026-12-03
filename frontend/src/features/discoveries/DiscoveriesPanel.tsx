@@ -81,7 +81,7 @@ const estimatedPoint = (item: Discovery): [number, number] | null =>
         ? item.estimated_player_pose
         : null
 
-const coordinates = (item: Discovery, _kind: 'sightings' | 'eggs') => {
+const coordinates = (item: Discovery) => {
   if (located(item)) {
     return `${item.position[0].toFixed(1)}, ${item.position[1].toFixed(1)}`
   }
@@ -116,7 +116,7 @@ export function DiscoveriesPanel() {
   const selected = useUi((state) => state.discoverySelection)
   const setSelected = useUi((state) => state.selectDiscovery)
   const [message, setMessage] = useState('')
-  const [kindFilter, setKindFilter] = useState<'all' | 'sightings' | 'eggs'>('all')
+  const [kindFilter, setKindFilter] = useState<'all' | 'sightings' | 'eggs' | 'suspected'>('all')
   const [previewKey, setPreviewKey] = useState<string | null>(null)
   const [hoverPreviewKey, setHoverPreviewKey] = useState<string | null>(null)
   const busy = useEngine((state) => !state.connected || isTaskActive(state.snapshot))
@@ -137,11 +137,26 @@ export function DiscoveriesPanel() {
   const displayed = [...entries, ...pendingEntries]
     .sort((a, b) => (b.item.last_seen ?? 0) - (a.item.last_seen ?? 0))
   const excluded = excludedEvidence(sightings.data, eggs.data).filter(({ item }) => item.map_id === mid)
+  // 疑似点位：只收未定位/被分类排除/CNN 疑似/未知闪烁/临近 Boss 的记录，
+  // 已定位且正常显示在发现档案里的目标不重复列出。
+  const suspectedRecords = (sightings.data?.sightings ?? [])
+    .filter((item) => {
+      if (item.map_id !== mid || item.dismissed || item.suspected !== true) return false
+      if (item.classification === 'egg' || item.classification === 'puzzle' || item.classification === 'background') return false
+      return item.discovery_state === 'unlocated'
+        || Boolean(item.boss_suspect)
+        || item.classification === 'special_kibo_suspected'
+        || item.classification === 'unknown_flashing'
+    })
+    .sort((a, b) => (b.last_seen ?? 0) - (a.last_seen ?? 0))
+  useEffect(() => {
+    if (kindFilter === 'suspected' && !suspectedRecords.length) setKindFilter('all')
+  }, [kindFilter, suspectedRecords.length])
   const active = [...displayed, ...excluded].find(
     ({ item, kind, excluded: isExcluded }) => discoveryKey(kind, item, isExcluded) === selected,
   )
   const error = sightings.error ?? eggs.error ?? dismiss.error
-  const apply = async (kind: 'sightings' | 'eggs', refs: string[], action: 'dismiss' | 'restore') => {
+  const apply = async (kind: 'sightings' | 'eggs', refs: string[], action: 'dismiss' | 'restore', suspected = false) => {
     const unique = [...new Set(refs)]
     if (locked || !unique.length) return
     const origin = context.current
@@ -150,7 +165,9 @@ export function DiscoveriesPanel() {
     try {
       if (
         !(await confirmAction(
-          `确认${action === 'restore' ? '恢复' : '清空（可恢复）'}当前地图的${unique.length}条${kind === 'eggs' ? '奇波蛋' : '特殊奇波'}观测记录？原始文件和截图不会被删除。`,
+          suspected
+            ? '确认删除这条疑似点位记录？原始截图和记录文件会保留，可在“列表管理 → 恢复”中找回。'
+            : `确认${action === 'restore' ? '恢复' : '清空（可恢复）'}当前地图的${unique.length}条${kind === 'eggs' ? '奇波蛋' : '特殊奇波'}观测记录？原始文件和截图不会被删除。`,
         ))
       )
         return
@@ -164,7 +181,9 @@ export function DiscoveriesPanel() {
       }
       const result = await dismiss.mutateAsync({ kind, refs: unique, action })
       if (useUi.getState().mapId !== mid) return
-      setMessage(`已${action === 'restore' ? '恢复' : '清空'}${result.changed}条观测记录，原始证据保留，可恢复。`)
+      setMessage(suspected
+        ? `已删除${result.changed}条疑似点位记录，可在列表管理中恢复。`
+        : `已${action === 'restore' ? '恢复' : '清空'}${result.changed}条观测记录，原始证据保留，可恢复。`)
       setSelected(null)
     } catch {
       /* 错误由mutation显示，保留原选择供重试。 */
@@ -193,7 +212,15 @@ export function DiscoveriesPanel() {
 
   const sightingsCount = displayed.filter((e) => e.kind === 'sightings').length
   const eggsCount = displayed.filter((e) => e.kind === 'eggs').length
-  const filteredDisplayed = kindFilter === 'all' ? displayed : displayed.filter((e) => e.kind === kindFilter)
+  const filteredDisplayed = kindFilter === 'suspected' ? []
+    : kindFilter === 'all' ? displayed : displayed.filter((e) => e.kind === kindFilter)
+  // 疑似点位按现有发现卡样式展示：把单条原始记录补成感知批次形状，不另画组件。
+  const suspectedEntries: EvidenceTarget[] = suspectedRecords.map((item) => ({
+    item: { ...item, group_kind: 'sensing_batch', member_count: 1, suspected_review: true },
+    kind: 'sightings',
+    excluded: false,
+  }))
+  const visibleEntries = kindFilter === 'suspected' ? suspectedEntries : filteredDisplayed
   const locatedEntries = entries.filter(({ item }) => located(item))
   const activeLocated = locatedEntries.filter(({ item, kind }) => !reviews[`${kind}:${item.group_id ?? item.ref}`])
   const archivedLocated = locatedEntries.filter(({ item, kind }) => Boolean(reviews[`${kind}:${item.group_id ?? item.ref}`]))
@@ -206,7 +233,6 @@ export function DiscoveriesPanel() {
       /* 错误由 mutation 提示 */
     }
   }
-
   return (
     <Panel title="发现" subtitle="北京时间 04:00 刷新周期">
       <div
@@ -471,13 +497,16 @@ export function DiscoveriesPanel() {
           {message && <p role="status" className="rounded-lg border border-primary/25 bg-primary/5 px-2.5 py-1.5 text-primary">{message}</p>}
         </div>
       )}
-      <Section title={`发现档案 · ${entries.length} 组${pendingEntries.length ? ` · ${pendingEntries.length} 条待确认` : ''}`}>
-        {sightingsCount > 0 && eggsCount > 0 && (
+      <Section title={kindFilter === 'suspected'
+        ? `发现档案 · 疑似点位 ${suspectedRecords.length} 条`
+        : `发现档案 · ${entries.length} 组${pendingEntries.length ? ` · ${pendingEntries.length} 条待确认` : ''}`}>
+        {(suspectedRecords.length > 0 || (sightingsCount > 0 && eggsCount > 0)) && (
           <div className="mb-2.5 flex items-center gap-1 rounded-xl bg-muted/60 p-1 text-xs" role="group" aria-label="按类别筛选发现">
             {([
               ['all', `全部 ${displayed.length}`],
               ['sightings', `特殊奇波 ${sightingsCount}`],
               ['eggs', `奇波蛋 ${eggsCount}`],
+              ...(suspectedRecords.length ? [['suspected', `疑似 ${suspectedRecords.length}`] as const] : []),
             ] as const).map(([key, label]) => (
               <button
                 key={key}
@@ -494,14 +523,14 @@ export function DiscoveriesPanel() {
           </div>
         )}
         {sightings.isPending || eggs.isPending ? <p className="py-6 text-center text-xs text-muted-foreground">加载发现…</p> : null}
-        {!filteredDisplayed.length && !sightings.isPending && !eggs.isPending && !error && (
+        {!visibleEntries.length && !sightings.isPending && !eggs.isPending && !error && (
           <div className="rounded-xl border border-dashed border-border/70 bg-muted/20 px-4 py-8 text-center">
             <p className="text-sm font-medium text-muted-foreground">还没有可展示的发现</p>
             <p className="mt-1 text-xs text-muted-foreground/80">完成巡航扫描后，定位到的特殊奇波与奇波蛋会显示在这里。</p>
           </div>
         )}
         <div className="flex flex-col gap-2">
-          {filteredDisplayed.map(({ item, kind }) => {
+          {visibleEntries.map(({ item, kind }) => {
             const key = `${kind}:${item.group_id ?? item.ref}`
             const fresh = kind === 'sightings' && isFresh(item, refreshCycle)
             const locationSummary = discoveryLocationSummary(item,
@@ -536,9 +565,11 @@ export function DiscoveriesPanel() {
                 <span className="flex items-center gap-2 text-[13px] font-medium">
                   <span className={cn('size-2 shrink-0 rounded-full', kind === 'eggs' ? 'bg-warning' : 'bg-primary', !located(item) && 'opacity-60')} />
                   <span className="min-w-0 flex-1 truncate">
-                    {item.group_kind === 'sensing_batch' && !located(item)
-                      ? `疑似${kind === 'eggs' ? '奇波蛋' : '特殊奇波'}（未精确定位）· ${item.member_count ?? item.members?.length ?? 1} 条`
-                      : `${kind === 'eggs' ? '奇波蛋' : '特殊奇波'} · ${String(item.id ?? '未编号')}`}
+                    {item.suspected_review
+                      ? `疑似${kind === 'eggs' ? '奇波蛋' : '特殊奇波'}${located(item) ? '' : '（未精确定位）'} · ${String(item.id ?? '未编号')}`
+                      : item.group_kind === 'sensing_batch' && !located(item)
+                        ? `疑似${kind === 'eggs' ? '奇波蛋' : '特殊奇波'}（未精确定位）· ${item.member_count ?? item.members?.length ?? 1} 条`
+                        : `${kind === 'eggs' ? '奇波蛋' : '特殊奇波'} · ${String(item.id ?? '未编号')}`}
                   </span>
                   <span className="shrink-0 rounded-full border border-border/60 bg-muted/60 px-2 py-0.5 text-[10px] font-normal text-muted-foreground">
                     {!located(item) && estimatedPoint(item) ? '疑似 · 未精确定位' : discoveryStateLabel(item)}
@@ -552,7 +583,7 @@ export function DiscoveriesPanel() {
                 )}
                 <span className="mt-2 flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
                   <MapPin className="size-3 shrink-0 text-muted-foreground/70" />
-                  <span className="truncate">{item.discovery_state === 'pending' ? '等待类别确认' : coordinates(item, kind)}</span>
+                  <span className="truncate">{item.discovery_state === 'pending' ? '等待类别确认' : coordinates(item)}</span>
                 </span>
                 <span className="mt-1.5 flex items-center justify-between border-t border-border/40 pt-1.5 text-[11px] text-muted-foreground tabular-nums">
                   <span>{item.observations} 次观测</span>
@@ -577,6 +608,31 @@ export function DiscoveriesPanel() {
                         className="rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 text-[10px] text-foreground hover:bg-muted"
                       >
                         {previewKey === `arc:${key}` ? '收起截图' : '截图'}
+                      </span>
+                    )}
+                    {Boolean(item.suspected_review) && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void apply('sightings', [item.ref], 'dismiss', true)
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            void apply('sightings', [item.ref], 'dismiss', true)
+                          }
+                        }}
+                        className={cn(
+                          'rounded border px-1.5 py-0.5 text-[10px]',
+                          locked
+                            ? 'border-border/70 text-muted-foreground'
+                            : 'border-destructive/40 text-destructive hover:bg-destructive/10',
+                        )}
+                      >
+                        删除
                       </span>
                     )}
                     <span>{stamp(item.last_seen)}</span>
