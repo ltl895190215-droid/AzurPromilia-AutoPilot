@@ -2,9 +2,10 @@ import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Copy, Minus, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { api } from '@/lib/api'
 import { useHealth, useWindowCommand, useWindowState } from '@/lib/queries'
 
-/** 仅原生宿主显示；只允许标题空白区拖动，地图与表单不会拖动整个窗口。 */
+/** 仅原生宿主显示；使用 Win32 原生 WM_NCLBUTTONDOWN 拖动，避免 pywebview JS 拖动状态久用后卡死。 */
 export function DesktopTitleBar() {
   const health = useHealth()
   const native = Boolean(health.data?.native_window)
@@ -31,7 +32,17 @@ export function DesktopTitleBar() {
   const maximized = Boolean(state.data?.maximized)
   return (
     <header className="flex h-8 shrink-0 items-center bg-chrome text-xs" data-desktop-titlebar>
-      <div className="pywebview-drag-region h-full min-w-0 flex-1 select-none" aria-hidden="true" />
+      <div
+        className="h-full min-w-0 flex-1 select-none"
+        aria-hidden="true"
+        onMouseDown={(e) => {
+          if (e.button === 0 && e.detail === 1) {
+            e.preventDefault()
+            void api.windowCommand('drag').catch(() => {})
+          }
+        }}
+        onDoubleClick={() => command.mutate('maximize')}
+      />
       <div className="flex h-full items-center">
         <Button
           variant="ghost"
